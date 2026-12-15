@@ -8,6 +8,8 @@ import {
   type SourceSpan,
 } from "./parser";
 
+import { editList, isListName, listContains } from "./rc1Lists";
+
 export type LaunchOptionDefinition =
   | { kind: "environment"; name: string; value: string }
   | { kind: "prefix"; command: string; argv: readonly string[] }
@@ -308,7 +310,11 @@ export class LaunchOptions {
 
   isEnabled(definition: LaunchOptionDefinition): boolean {
     if (!this.editable) return false;
-    if (definition.kind === "environment") return this.getEnvironment(definition.name) === definition.value;
+    if (definition.kind === "environment") {
+      const current = this.getEnvironment(definition.name);
+      if (isListName(definition.name)) return current !== undefined && listContains(definition.name, current, definition.value);
+      return current === definition.value;
+    }
     return findDefinitionSpans(this.parsed, definition).length > 0;
   }
 
@@ -349,6 +355,23 @@ export class LaunchOptions {
   private applyOne(edit: LaunchOptionsEdit): LaunchOptionsEditResult {
     if (!isValidLaunchOption(edit.definition)) {
       return { ok: false, value: this, error: "invalid-definition" };
+    }
+    const definition = edit.definition;
+    if (definition.kind === "environment" && isListName(definition.name)) {
+      const slots = this.parsed.assignments.filter((a) => a.name === definition.name);
+      if (slots.length > 1 || (slots.length === 1 && slots[0].value === undefined))
+        return { ok: false, value: this, error: "invalid-result" };
+      const existing = slots[0]?.value ?? "";
+      const next = editList(definition.name, existing, definition.value, edit.kind === "enable");
+      if (next === undefined) return { ok: false, value: this, error: "invalid-result" };
+      if (next === existing) return { ok: true, value: this, changed: false };
+      const updated = { ...definition, value: next };
+      if (slots.length === 0) return this.finish(applyTextEdits(this.source, [insertionEdit(this.parsed, updated)]));
+      const span = slots[0].span;
+      return this.finish(applyTextEdits(this.source, [{
+        span: next === "" ? leadingOwnedSpan(this.source, span) : span,
+        replacement: next === "" ? "" : renderLaunchOptionDefinition(updated),
+      }]));
     }
     if (edit.kind === "disable") {
       const deletions = removeDefinitionEdits(this.parsed, edit.definition);
